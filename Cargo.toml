@@ -1,10 +1,18 @@
 [package]
 name = "qpack"
 version = "0.1.0"
+license = "MIT"
+readme = "README.md"
 edition = "2024"
+
+[features]
+default = []
+tracing = ["dep:tracing"]
 
 [dependencies]
 bytes = "1.11.0"
+
+tracing = { version = "0.1.34", optional = true }
 
 [dev-dependencies]
 assert_matches = "1.5.0"
