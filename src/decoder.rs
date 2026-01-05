@@ -25,7 +25,7 @@ use super::{
 
 use super::{prefix_int, prefix_string};
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum DecoderError {
     InvalidInteger(prefix_int::Error),
     InvalidString(prefix_string::Error),

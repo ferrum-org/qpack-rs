@@ -17,7 +17,7 @@ pub use self::{
 
 use crate::prefix_int::{self, Error as IntegerError};
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Error {
     UnexpectedEnd,
     Integer(IntegerError),

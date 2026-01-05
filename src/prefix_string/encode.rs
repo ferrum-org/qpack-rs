@@ -1,6 +1,6 @@
 use super::BitWindow;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct Error {
     buffer_pos: BitWindow,
     len: usize,

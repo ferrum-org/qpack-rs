@@ -2,9 +2,7 @@ use std::fmt;
 
 use bytes::{Buf, BufMut};
 
-// use crate::proto::coding::{self, BufExt, BufMutExt};
-
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Error {
     Overflow,
     UnexpectedEnd,

@@ -22,7 +22,7 @@ use super::{
     },
 };
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum EncoderError {
     Insertion(DynamicTableError),
     InvalidString(StringError),

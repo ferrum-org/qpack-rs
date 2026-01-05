@@ -1,6 +1,6 @@
 use super::BitWindow;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Error {
     MissingBits(BitWindow),
     Unhandled(BitWindow, usize),
