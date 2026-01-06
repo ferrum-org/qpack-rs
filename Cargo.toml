@@ -3,6 +3,8 @@ name = "qpack"
 version = "0.1.0"
 license = "MIT"
 readme = "README.md"
+repository = "https://codeberg.org/gnunicorn/qpack-rs"
+description = "HTTP3 QPACK header compression algorithm accoring to IETF#9204."
 edition = "2024"
 
 [features]
