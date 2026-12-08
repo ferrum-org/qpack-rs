@@ -133,20 +133,39 @@ impl HeaderPrefix {
         }
 
         // 4.5.1.1. Required Insert Count
+        // XRAY-PATCH 3: RFC 9204's algorithm, errors included. Upstream's
+        // took any encoded value: one above FullRange or decoding past
+        // TotalNumberOfInserts + MaxEntries underflowed (a panic in debug
+        // builds, a stream blocked on ~2^64 inserts in release ones) or
+        // blocked the stream on inserts no encoder may reference yet. The
+        // `max_table_size == 0` return above (`decode_stateless`) is
+        // upstream's.
         let required = if self.encoded_insert_count == 0 {
             0
         } else {
-            let mut insert_count = self.encoded_insert_count - 1;
+            let invalid = Err(ParseError::InvalidInsertCount(self.encoded_insert_count));
             let max_entries = max_table_size / 32;
-            let mut wrapped = total_inserted % (2 * max_entries);
-
-            if wrapped >= insert_count + max_entries {
-                insert_count += 2 * max_entries;
-            } else if wrapped + max_entries < insert_count {
-                wrapped += 2 * max_entries;
+            let full_range = 2 * max_entries;
+            if self.encoded_insert_count > full_range {
+                return invalid;
             }
-
-            insert_count + total_inserted - wrapped
+            let max_value = total_inserted + max_entries;
+            // The largest possible Required Insert Count that is 0 mod
+            // FullRange.
+            let max_wrapped = max_value / full_range * full_range;
+            let mut required = max_wrapped + self.encoded_insert_count - 1;
+            // Past MaxValue, the encoder's value wrapped one fewer time.
+            if required > max_value {
+                if required <= full_range {
+                    return invalid;
+                }
+                required -= full_range;
+            }
+            // A Required Insert Count of 0 is encoded as 0.
+            if required == 0 {
+                return invalid;
+            }
+            required
         };
 
         let base = if required == 0 {

@@ -6,6 +6,9 @@ pub enum ParseError {
     String(prefix_string::Error),
     InvalidPrefix(u8),
     InvalidBase(isize),
+    /// XRAY-PATCH 3: an encoded Required Insert Count RFC 9204 4.5.1.1
+    /// rejects.
+    InvalidInsertCount(usize),
 }
 
 impl From<prefix_int::Error> for ParseError {

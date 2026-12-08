@@ -118,10 +118,15 @@ impl VirtualAddressSpace {
     }
 
     pub fn post_base(&self, base: usize, index: RelativeIndex) -> Result<usize, Error> {
-        if self.delta == 0 || base + index >= self.inserted || base + index < self.dropped {
-            Err(Error::PostbaseIndex(index))
-        } else {
-            Ok(base + index - self.dropped)
+        // XRAY-PATCH: a peer's Delta Base and post-base index can each be
+        // near usize::MAX; their sum must not overflow (a debug panic).
+        match base.checked_add(index) {
+            Some(absolute)
+                if self.delta != 0 && absolute < self.inserted && absolute >= self.dropped =>
+            {
+                Ok(absolute - self.dropped)
+            }
+            _ => Err(Error::PostbaseIndex(index)),
         }
     }
 
@@ -286,5 +291,15 @@ mod tests {
         assert!(!vas.evicted(2));
         vas.drop();
         assert!(vas.evicted(2));
+    }
+
+    #[test]
+    fn post_base_index_sum_does_not_overflow() {
+        let mut vas = VirtualAddressSpace::default();
+        (0..4).for_each(|_| {
+            vas.add();
+        });
+        assert!(vas.post_base(usize::MAX - 1, 5).is_err());
+        assert_eq!(vas.post_base(1, 2), Ok(3));
     }
 }

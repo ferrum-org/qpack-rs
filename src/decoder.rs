@@ -1,5 +1,5 @@
 use bytes::{Buf, BufMut};
-use std::{convert::TryInto, fmt, io::Cursor, num::TryFromIntError};
+use std::{fmt, io::Cursor, num::TryFromIntError};
 
 #[cfg(feature = "tracing")]
 use tracing::trace;
@@ -18,8 +18,8 @@ use super::{
     },
     parse_error::ParseError,
     stream::{
-        Duplicate, DynamicTableSizeUpdate, EncoderInstruction, HeaderAck, InsertCountIncrement,
-        InsertWithNameRef, InsertWithoutNameRef, StreamCancel,
+        Duplicate, DynamicTableSizeUpdate, EncoderInstruction, HeaderAck, InsertWithNameRef,
+        InsertWithoutNameRef, StreamCancel,
     },
 };
 
@@ -38,6 +38,9 @@ pub enum DecoderError {
     UnexpectedEnd,
     HeaderTooLong(u64),
     BufSize(TryFromIntError),
+    /// XRAY-PATCH 3: an encoded Required Insert Count RFC 9204 4.5.1.1
+    /// rejects (QPACK_DECOMPRESSION_FAILED).
+    InvalidRequiredInsertCount(usize),
 }
 
 impl std::error::Error for DecoderError {}
@@ -56,6 +59,9 @@ impl std::fmt::Display for DecoderError {
             DecoderError::UnexpectedEnd => write!(f, "unexpected end"),
             DecoderError::HeaderTooLong(_) => write!(f, "header too long"),
             DecoderError::BufSize(_) => write!(f, "number in buffer wrong size"),
+            DecoderError::InvalidRequiredInsertCount(n) => {
+                write!(f, "invalid encoded required insert count: {}", n)
+            }
         }
     }
 }
@@ -80,14 +86,43 @@ pub struct Decoded {
 
 pub struct Decoder {
     table: DynamicTable,
+    /// XRAY-PATCH 2: the SETTINGS_QPACK_MAX_TABLE_CAPACITY this decoder
+    /// advertised (`None` in upstream's tests: the table's current size).
+    max_capacity: Option<usize>,
 }
 
 impl Decoder {
+    /// XRAY-PATCH 2: a decoder that advertised `max_capacity` and
+    /// `max_blocked` streams. The encoder cannot set a larger capacity, and
+    /// Required Insert Count decodes against `max_capacity` (RFC 9204
+    /// 4.5.1.1 `MaxTableCapacity`), not the capacity the encoder chose.
+    pub fn new(max_capacity: usize, max_blocked: usize) -> Result<Self, DecoderError> {
+        let mut table = DynamicTable::new();
+        table.set_max_blocked(max_blocked)?;
+        Ok(Self {
+            table,
+            max_capacity: Some(max_capacity),
+        })
+    }
+
     // Decode field lines received on Request of Push stream.
     // https://www.rfc-editor.org/rfc/rfc9204.html#name-field-line-representations
     pub fn decode_header<T: Buf>(&self, buf: &mut T) -> Result<Decoded, DecoderError> {
-        let (required_ref, base) = HeaderPrefix::decode(buf)?
-            .get(self.table.total_inserted(), self.table.max_mem_size())?;
+        self.decode_header_max(buf, u64::MAX)
+    }
+
+    /// XRAY-PATCH 2: [`Self::decode_header`] that stops once the decoded
+    /// fields pass `max_size` (RFC 9204 4.1.1.3 sizes), as
+    /// [`decode_stateless`] does: a 1-byte dynamic reference can expand to
+    /// a whole table entry.
+    pub fn decode_header_max<T: Buf>(
+        &self,
+        buf: &mut T,
+        max_size: u64,
+    ) -> Result<Decoded, DecoderError> {
+        let max_capacity = self.max_capacity.unwrap_or(self.table.max_mem_size());
+        let (required_ref, base) =
+            HeaderPrefix::decode(buf)?.get(self.table.total_inserted(), max_capacity)?;
 
         if required_ref > self.table.total_inserted() {
             return Err(DecoderError::MissingRefs(required_ref));
@@ -100,6 +135,9 @@ impl Decoder {
         while buf.has_remaining() {
             let field = Self::parse_header_field(&decoder_table, buf)?;
             mem_size += field.mem_size() as u64;
+            if mem_size > max_size {
+                return Err(DecoderError::HeaderTooLong(mem_size));
+            }
             fields.push(field);
         }
 
@@ -125,14 +163,22 @@ impl Decoder {
             match instruction {
                 Instruction::Insert(field) => self.table.put(field)?,
                 Instruction::TableSizeUpdate(size) => {
+                    if self.max_capacity.is_some_and(|max| size > max) {
+                        return Err(DecoderError::DynamicTable(
+                            DynamicTableError::MaximumTableSizeTooLarge,
+                        ));
+                    }
                     self.table.set_max_size(size)?;
                 }
             }
         }
 
+        // XRAY-PATCH 3: the increment is a 6-bit prefix integer of any size;
+        // upstream's `InsertCountIncrement(u8)` failed past 255 inserts in
+        // one read (`BufSize`), an error that closes a valid connection.
         if self.table.total_inserted() != inserted_on_start {
-            InsertCountIncrement((self.table.total_inserted() - inserted_on_start).try_into()?)
-                .encode(write);
+            let increment = self.table.total_inserted() - inserted_on_start;
+            prefix_int::encode(6, 0b00, increment as u64, write);
         }
 
         Ok(self.table.total_inserted())
@@ -264,7 +310,10 @@ pub fn decode_stateless<T: Buf>(buf: &mut T, max_size: u64) -> Result<Decoded, D
 #[cfg(test)]
 impl From<DynamicTable> for Decoder {
     fn from(table: DynamicTable) -> Self {
-        Self { table }
+        Self {
+            table,
+            max_capacity: None,
+        }
     }
 }
 
@@ -330,6 +379,7 @@ impl From<ParseError> for DecoderError {
             ParseError::String(x) => DecoderError::InvalidString(x),
             ParseError::InvalidPrefix(p) => DecoderError::UnknownPrefix(p),
             ParseError::InvalidBase(b) => DecoderError::BadBaseIndex(b),
+            ParseError::InvalidInsertCount(n) => DecoderError::InvalidRequiredInsertCount(n),
         }
     }
 }
@@ -343,6 +393,7 @@ impl From<TryFromIntError> for DecoderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::InsertCountIncrement;
     use crate::tests::helpers::{TABLE_SIZE, build_table_with_size};
 
     // #[test]
@@ -754,5 +805,158 @@ mod tests {
         let decoder = Decoder::from(table);
         let Decoded { fields, .. } = decoder.decode_header(&mut read).unwrap();
         assert_eq!(fields, &[field(max_entries + 6), field(max_entries + 10)]);
+    }
+}
+
+#[cfg(test)]
+mod xray_tests {
+    use super::*;
+    use crate::encoder::{Encoder, set_dynamic_table_size};
+    use std::io::Cursor;
+
+    /// XRAY-PATCH 2: dynamic references round-trip through a decoder built
+    /// with `new`, a block arriving before its inserts is MissingRefs, and a
+    /// capacity above the advertised one is refused.
+    #[test]
+    fn new_decoder_tracks_the_encoder_within_its_advertised_capacity() {
+        let mut enc_table = DynamicTable::new();
+        enc_table.set_max_size(4096).unwrap();
+        enc_table.set_max_blocked(128).unwrap();
+        let mut encoder = Encoder::from(enc_table);
+        let mut decoder = Decoder::new(4096, 128).unwrap();
+
+        let mut setup = vec![];
+        set_dynamic_table_size(&mut DynamicTable::new(), &mut setup, 4096).unwrap();
+        let mut acks = vec![];
+        decoder
+            .on_encoder_recv(&mut Cursor::new(&setup), &mut acks)
+            .unwrap();
+
+        let fields = vec![
+            HeaderField::new(":method", "GET"),
+            HeaderField::new("user-agent", "Mozilla/5.0 (Firefox)"),
+            HeaderField::new("x-custom", "value"),
+        ];
+        let (mut block, mut inserts) = (vec![], vec![]);
+        encoder
+            .encode(4, &mut block, &mut inserts, fields.clone())
+            .unwrap();
+        assert!(!inserts.is_empty(), "the encoder used the dynamic table");
+        // Before the encoder stream: blocked.
+        assert!(matches!(
+            decoder.decode_header(&mut Cursor::new(&block)),
+            Err(DecoderError::MissingRefs(_))
+        ));
+        let mut increments = vec![];
+        decoder
+            .on_encoder_recv(&mut Cursor::new(&inserts), &mut increments)
+            .unwrap();
+        assert!(!increments.is_empty(), "Insert Count Increment");
+        let decoded = decoder.decode_header(&mut Cursor::new(&block)).unwrap();
+        assert_eq!(decoded.fields, fields);
+        assert!(decoded.dyn_ref);
+        assert!(matches!(
+            decoder.decode_header_max(&mut Cursor::new(&block), 40),
+            Err(DecoderError::HeaderTooLong(_))
+        ));
+
+        let mut too_big = vec![];
+        set_dynamic_table_size(&mut DynamicTable::new(), &mut too_big, 4097).unwrap();
+        assert!(matches!(
+            decoder.on_encoder_recv(&mut Cursor::new(&too_big), &mut vec![]),
+            Err(DecoderError::DynamicTable(
+                DynamicTableError::MaximumTableSizeTooLarge
+            ))
+        ));
+    }
+
+    /// XRAY-PATCH 3: 300 inserts read at once are one Insert Count
+    /// Increment of 300 (upstream's `u8` increment failed with `BufSize`).
+    #[test]
+    fn more_than_255_inserts_in_one_read() {
+        let mut decoder = Decoder::new(4096, 128).unwrap();
+        let mut instructions = vec![];
+        DynamicTableSizeUpdate(4096).encode(&mut instructions);
+        for i in 0..300 {
+            if i % 2 == 0 {
+                InsertWithoutNameRef::new(format!("x-{i}"), "v".into())
+                    .encode(&mut instructions)
+                    .unwrap();
+            } else {
+                Duplicate(0).encode(&mut instructions);
+            }
+        }
+        let mut increments = vec![];
+        let total = decoder
+            .on_encoder_recv(&mut Cursor::new(&instructions), &mut increments)
+            .unwrap();
+        assert_eq!(total, 300);
+        let mut read = Cursor::new(&increments);
+        assert_eq!(prefix_int::decode(6, &mut read), Ok((0b00, 300)));
+        assert!(!read.has_remaining());
+    }
+
+    /// The field section prefix of `encoded` Required Insert Count, base
+    /// equal to it, then `:method: GET`.
+    fn block(encoded: u64) -> Vec<u8> {
+        let mut block = vec![];
+        prefix_int::encode(8, 0, encoded, &mut block);
+        prefix_int::encode(7, 0, 0, &mut block);
+        block.push(0xd1);
+        block
+    }
+
+    /// A decoder of a 4096-byte table (128 entries) after `inserts`.
+    fn decoder_after(inserts: usize) -> Decoder {
+        let mut decoder = Decoder::new(4096, 128).unwrap();
+        let mut instructions = vec![];
+        DynamicTableSizeUpdate(4096).encode(&mut instructions);
+        for i in 0..inserts {
+            InsertWithoutNameRef::new(format!("x-{i}"), "v".into())
+                .encode(&mut instructions)
+                .unwrap();
+        }
+        decoder
+            .on_encoder_recv(&mut Cursor::new(&instructions), &mut vec![])
+            .unwrap();
+        decoder
+    }
+
+    /// XRAY-PATCH 3: RFC 9204 4.5.1.1. An encoded Required Insert Count
+    /// above 2 * MaxEntries, one decoding above TotalNumberOfInserts +
+    /// MaxEntries, or to 0, is an error, not a wait for inserts that cannot
+    /// legitimately come (upstream underflowed on some: a panic in debug
+    /// builds, a stream blocked on ~2^64 inserts in release ones).
+    #[test]
+    fn a_bogus_required_insert_count_is_an_error() {
+        let decoder = decoder_after(0);
+        for encoded in [1, 130, 200, 256, 257, 1 << 20] {
+            assert!(
+                matches!(
+                    decoder.decode_header(&mut Cursor::new(block(encoded))),
+                    Err(DecoderError::InvalidRequiredInsertCount(_))
+                ),
+                "encoded {encoded}"
+            );
+        }
+        // 128 (TotalNumberOfInserts + MaxEntries) may still come.
+        assert_eq!(
+            decoder.decode_header(&mut Cursor::new(block(129))),
+            Err(DecoderError::MissingRefs(128))
+        );
+
+        // After 300 inserts, 300 encodes as 300 % 256 + 1 and 256 as 1.
+        let decoder = decoder_after(300);
+        for (encoded, required) in [(45, 300), (1, 256), (173, 428)] {
+            let decoded = decoder.decode_header(&mut Cursor::new(block(encoded)));
+            match required {
+                428 => assert_eq!(decoded, Err(DecoderError::MissingRefs(428))),
+                _ => assert!(decoded.unwrap().dyn_ref, "encoded {encoded}"),
+            }
+        }
+        assert!(matches!(
+            decoder.decode_header(&mut Cursor::new(block(257))),
+            Err(DecoderError::InvalidRequiredInsertCount(_))
+        ));
     }
 }

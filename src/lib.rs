@@ -1,5 +1,6 @@
 pub use self::{
-    decoder::{Decoded, DecoderError, decode_stateless},
+    decoder::{Decoded, Decoder, DecoderError, ack_header, decode_stateless, stream_canceled},
+    dynamic::{DynamicTable, Error as DynamicTableError},
     encoder::{EncoderError, encode_stateless},
     field::HeaderField,
 };
